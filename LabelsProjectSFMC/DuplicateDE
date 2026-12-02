@@ -1,0 +1,149 @@
+<script runat="server">
+/*
+  Duplicate Data Extensions (structure only) – SFMC SSJS / WSProxy
+  Copies every DE in the source folder into the target folder, adding a suffix to each name (e.g. _MAN).
+  For several target folders, change CONFIG and run once per folder.
+  Run on a CloudPage (so you see the log). Start with dryRun: true.
+  Works in batches: each page load creates batchSize DEs, then reloads until done.
+*/
+Platform.Load("core", "1.1.1");
+var api = new Script.Util.WSProxy();
+
+/* Change the folder IDs for each run, then run again for the next folder. */
+var CONFIG = {
+  sourceFolderId: "sourceDEFolder",          // CategoryID of the folder with the 75 DEs
+  targetFolderId: "targetDEFolder",          // CategoryID of the folder for the copies
+  suffix: "suffix for new DE",                 // added to the end of every copied DE name
+  dryRun: true,                   // true = only show what would be created
+  batchSize: 8,                   // DEs created per page load (keeps under the CloudPage time limit)
+  autoContinue: true              // reload the page automatically until all DEs are done
+};
+
+/* Optional helper: list folders by name to find their IDs.
+   Uncomment, set the name, run, then comment it out again. */
+// findFolder("IT");
+
+function log(s) { Write(s + "<br>"); }
+function isTrue(v) { return String(v).toLowerCase() === "true"; }
+
+function retrieveAll(type, cols, filter) {
+  var out = [];
+  var res = api.retrieve(type, cols, filter);
+  out = out.concat(res.Results);
+  while (res.HasMoreRows) {
+    res = api.getNextBatch(type, res.RequestID);
+    out = out.concat(res.Results);
+  }
+  return out;
+}
+
+function findFolder(name) {
+  var rows = retrieveAll("DataFolder", ["ID", "Name", "ParentFolder.Name", "ContentType"], {
+    LeftOperand:  { Property: "Name", SimpleOperator: "equals", Value: name },
+    LogicalOperator: "AND",
+    RightOperand: { Property: "ContentType", SimpleOperator: "equals", Value: "dataextension" }
+  });
+  for (var i = 0; i < rows.length; i++) {
+    log("Folder '" + rows[i].Name + "' ID=" + rows[i].ID +
+        " parent='" + (rows[i].ParentFolder ? rows[i].ParentFolder.Name : "") + "'");
+  }
+}
+
+function deExists(name) {
+  var r = api.retrieve("DataExtension", ["CustomerKey"],
+    { Property: "Name", SimpleOperator: "equals", Value: name });
+  return r.Results && r.Results.length > 0;
+}
+
+function getFields(deKey) {
+  var f = retrieveAll("DataExtensionField",
+    ["Name", "FieldType", "MaxLength", "Scale", "IsPrimaryKey", "IsRequired", "DefaultValue", "Ordinal"],
+    { Property: "DataExtension.CustomerKey", SimpleOperator: "equals", Value: deKey });
+  f.sort(function (a, b) { return Number(a.Ordinal) - Number(b.Ordinal); });
+  return f;
+}
+
+function buildField(f) {
+  var nf = {
+    Name: f.Name,
+    FieldType: f.FieldType,
+    IsPrimaryKey: isTrue(f.IsPrimaryKey),
+    IsRequired: isTrue(f.IsRequired) || isTrue(f.IsPrimaryKey)
+  };
+  if ((f.FieldType == "Text" || f.FieldType == "Decimal") && f.MaxLength) nf.MaxLength = Number(f.MaxLength);
+  if (f.FieldType == "Decimal" && f.Scale) nf.Scale = Number(f.Scale);
+  if (f.DefaultValue !== null && f.DefaultValue !== undefined && String(f.DefaultValue) !== "") nf.DefaultValue = f.DefaultValue;
+  return nf;
+}
+
+try {
+  var des = retrieveAll("DataExtension",
+    ["Name", "CustomerKey", "Description", "IsSendable", "IsTestable", "SendableDataExtensionField.Name"],
+    { Property: "CategoryID", SimpleOperator: "equals", Value: CONFIG.sourceFolderId });
+
+  // Names already in the target folder (one call instead of one per DE)
+  var existing = {};
+  var tgt = retrieveAll("DataExtension", ["Name"],
+    { Property: "CategoryID", SimpleOperator: "equals", Value: CONFIG.targetFolderId });
+  for (var t = 0; t < tgt.length; t++) existing[tgt[t].Name] = true;
+
+  var todo = [], tooLong = 0;
+  for (var i = 0; i < des.length; i++) {
+    var n = des[i].Name + CONFIG.suffix;
+    if (n.length > 128) { log("SKIP (name too long): " + n); tooLong++; continue; }
+    if (!existing[n]) todo.push(des[i]);
+  }
+
+  log("<b>Source: " + des.length + " DEs. Already copied: " + (des.length - todo.length - tooLong) +
+      ". Left to create: " + todo.length + ". dryRun=" + CONFIG.dryRun + "</b>");
+
+  if (CONFIG.dryRun) {
+    for (var d = 0; d < todo.length; d++) log("WOULD CREATE: " + todo[d].Name + CONFIG.suffix);
+  } else {
+    var created = 0, failed = 0;
+    var limit = Math.min(CONFIG.batchSize, todo.length);
+
+    for (var b = 0; b < limit; b++) {
+      var de = todo[b];
+      var newName = de.Name + CONFIG.suffix;
+      var fields = getFields(de.CustomerKey);
+      var newFields = [];
+      for (var j = 0; j < fields.length; j++) newFields.push(buildField(fields[j]));
+
+      var obj = {
+        Name: newName,
+        CategoryID: CONFIG.targetFolderId,
+        Description: de.Description || "",
+        IsSendable: isTrue(de.IsSendable),
+        IsTestable: isTrue(de.IsTestable),
+        Fields: newFields
+      };
+
+      if (obj.IsSendable && de.SendableDataExtensionField && de.SendableDataExtensionField.Name) {
+        var sName = de.SendableDataExtensionField.Name, sType = "Text";
+        for (var k = 0; k < fields.length; k++) if (fields[k].Name == sName) sType = fields[k].FieldType;
+        obj.SendableDataExtensionField = { Name: sName, FieldType: sType };
+        obj.SendableSubscriberField = { Name: "Subscriber Key", Value: "" };
+      }
+
+      var r = api.createItem("DataExtension", obj);
+      if (r.Status == "OK") { log("CREATED: " + newName); created++; }
+      else { log("<span style='color:red'>FAILED: " + newName + " – " + Stringify(r.Results) + "</span>"); failed++; }
+    }
+
+    var left = todo.length - created;
+    log("<b>This batch: created " + created + ", failed " + failed + ". Still left: " + left + ".</b>");
+
+    if (failed > 0) {
+      log("<b style='color:red'>Stopped because of errors. Fix them, then reload the page to continue.</b>");
+    } else if (left > 0 && CONFIG.autoContinue) {
+      log("Continuing with the next batch in 3 seconds…");
+      Write('<meta http-equiv="refresh" content="3">');
+    } else if (left === 0) {
+      log("<b style='color:green'>All done for this folder.</b>");
+    }
+  }
+} catch (e) {
+  log("<span style='color:red'>ERROR: " + Stringify(e) + "</span>");
+}
+</script>
